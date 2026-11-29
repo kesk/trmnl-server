@@ -442,6 +442,48 @@
       (when (smhi/thunder? (:symbol point))
         (draw-thunder-flash canvas (slot-center x w n i) cy 22.0 30.0)))))
 
+(defn- draw-snowflake
+  "A six-armed snowflake of radius r centered on (cx, cy), each arm carrying one
+   pair of side branches, backed by a white halo the way draw-thunder-flash's
+   bolt is: every stroke is drawn first in white at the black width plus twice
+   the halo, then in black on top. The halo fills the narrow gaps between a
+   branch and its arm, which is fine here -- unlike the bolt, the flake is read
+   as black strokes on a white blob, so the blob's outline doesn't have to be
+   flake-shaped. One arm points straight up, so the flake sits square in its
+   column."
+  [canvas cx cy r]
+  (let [halo    2.5
+        width   1.5
+        at      (fn [d angle] [(+ cx (* d (Math/cos angle))) (+ cy (* d (Math/sin angle)))])
+        strokes (for [k      (range 6)
+                      :let   [a      (+ (/ Math/PI -2) (* k (/ Math/PI 3)))
+                              base   (* 0.6 r)
+                              branch (* 0.36 r)
+                              [bx by] (at base a)
+                              spur   (fn [da] [[bx by]
+                                               [(+ bx (* branch (Math/cos (+ a da))))
+                                                (+ by (* branch (Math/sin (+ a da))))]])]
+                      stroke [[[cx cy] (at r a)]
+                              (spur (/ Math/PI 4))
+                              (spur (/ Math/PI -4))]]
+                  stroke)]
+    (doseq [s strokes]
+      (img/draw-polyline canvas s :width (+ width (* 2 halo)) :paint Color/WHITE))
+    (doseq [s strokes]
+      (img/draw-polyline canvas s :width width))))
+
+(defn snowflakes
+  "Marks each snowy hour (sleet included, see smhi/snow?) with a snowflake,
+   centered on cy -- the thunder bolts' counterpart, placed the same way: inside
+   the cloud strip, on the hour's slot-center, carved out of the checkerboard by
+   its halo. A symbol code is never both thunder and snow, so the two never
+   share a column."
+  [canvas points x cy w]
+  (let [n (count points)]
+    (doseq [[i point] (map-indexed vector points)]
+      (when (smhi/snow? (:symbol point))
+        (draw-snowflake canvas (slot-center x w n i) cy 13.0)))))
+
 (defn- rain-background
   "Shades a light stippled column behind every hour that has any
    precipitation, spanning from the cloud strip all the way down to the
@@ -1062,6 +1104,8 @@
        ;; and the gap under the strip is the chart's now. A thundery hour is an
        ;; overcast one, so there's always strip to carve.
        (thunder-flashes canvas points 40 cloud-y 720)
+       ;; Snowflakes the same way: ~33px across including halo, so 120..152.
+       (snowflakes canvas points 40 cloud-y 720)
        ;; Over the strip but under everything else, so labels and plaques cut
        ;; the dividers rather than being struck through.
        (day-dividers canvas points 40 720 118 (+ precip-y precip-h))

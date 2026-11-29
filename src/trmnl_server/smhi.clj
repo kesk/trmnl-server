@@ -171,6 +171,19 @@
   [symbol-code]
   (contains? thunder-symbol-codes symbol-code))
 
+(def snow-symbol-codes
+  "Wsymb2 codes with snow in them: the snow showers and snowfall (15-17, 25-27)
+   and the sleet ones (12-14, 22-24, snöblandat). Sleet counts deliberately --
+   the marker means \"snow is falling\", and in Gothenburg most of the winter's
+   snow arrives mixed with rain. Read off the symbol code, like thunder?, so the
+   marker agrees with the condition text in the header."
+  #{12 13 14 15 16 17 22 23 24 25 26 27})
+
+(defn snow?
+  "Whether an SMHI symbol code has snow in it, sleet included (see snow-symbol-codes)."
+  [symbol-code]
+  (contains? snow-symbol-codes symbol-code))
+
 (def ^:private hour-format (DateTimeFormatter/ofPattern "HH:mm"))
 (def ^:private day-format (DateTimeFormatter/ofPattern "EEE" swedish))
 (def ^:private stamp-format (DateTimeFormatter/ofPattern "d MMM HH:mm" swedish))
