@@ -62,7 +62,7 @@ clojure -T:build uber
 java -jar target/trmnl-server.jar --serve
 
 # Build the uberjar, ship it to the Raspberry Pi running the live server
-# (host "dashboard-pi", systemd unit trmnl-server.service, see deploy/trmnl-server.service),
+# (host "navet", systemd unit trmnl-server.service, see deploy/trmnl-server.service),
 # and restart it — a babashka script, not a JVM Clojure one (see deploy.clj).
 # Never ships a secret: the device registry (devices.edn, below) and the admin password
 # (admin.env, see deploy/admin.env.example) both live only on the Pi. Deploy just warns

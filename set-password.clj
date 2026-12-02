@@ -22,7 +22,7 @@
 (require '[babashka.process :refer [shell process]]
   '[clojure.string :as str])
 
-(def host "dashboard-pi")
+(def host "navet")
 
 (def args (set *command-line-args*))
 (def print-only? (contains? args "--print"))

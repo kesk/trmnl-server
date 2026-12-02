@@ -1,5 +1,5 @@
 #!/usr/bin/env bb
-;; Builds an uberjar and ships it to dashboard-pi, then restarts the systemd service.
+;; Builds an uberjar and ships it to navet, then restarts the systemd service.
 ;;
 ;; Target: the live service — ~/trmnl-server, port 8080, unit trmnl-server.
 ;;
@@ -14,7 +14,7 @@
 (require '[babashka.process :refer [shell]]
   '[babashka.fs :as fs])
 
-(def host "dashboard-pi")
+(def host "navet")
 (def jar-path "target/trmnl-server.jar")
 (def devices-path "devices.edn")
 
