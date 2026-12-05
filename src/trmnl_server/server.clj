@@ -2,8 +2,8 @@
   "HTTP surface for the forecast screens: routing, the API a real TRMNL OG device polls
    when pointed at a custom server (GET /api/display, GET /api/setup, POST /api/log),
    the file routes serving rendered and archived PNGs, and the human-facing pages
-   (/, the per-display /devices/<id> and /devices/<id>/archive, and the /login form gating
-   them). Uses http-kit as both the Ring request/response convention
+   (/, the per-display /devices/<id> and /devices/<id>/archive, and the forms that
+   configure and edit a display). Uses http-kit as both the Ring request/response convention
    and the embedded server — handlers are plain (fn [request] response-map) fns
    dispatched on :request-method/:uri in `handler`, chosen over a Ring+Jetty stack for
    a single, self-contained dependency given how few routes there are.
@@ -19,23 +19,23 @@
    inside the page. That segment is the registry's `:id`, never its `:name` and never its
    MAC. Not the name, so a display can be renamed without breaking its URLs (see
    server.devices); not the MAC, because /api/setup issues a token on presentation of a
-   registered MAC alone, so it stays out of reach even for someone past the login.
+   registered MAC alone, so it stays out of reach even for someone past the gate.
 
-   The human pages are gated separately, by a single admin password and a signed session
-   cookie (server.auth) — a browser can log in, a display cannot, so the two
-   authentication schemes stay disjoint: /api/*, /images/* and /health never see the
-   session gate.
+   The human pages are gated separately: signed in by Cloudflare Access in front of the
+   tunnel, and the token it attaches checked here (server.auth) — a browser can sign in, a
+   display cannot, so the two authentication schemes stay disjoint: /api/*, /images/* and
+   /health never see the gate.
 
-   Two of those pages are forms rather than reports: /devices/new registers a display that
-   has polled without an entry, and /devices/<id>/edit changes where an existing one's
-   forecast comes from. They are the only routes here that write anything, so they carry a
-   second check on top of the session — see same-origin? — and they are the reason the
-   registry is no longer read-only at runtime (server.devices).
+   Two of those pages are forms rather than reports: /devices/<id>/configure says what and
+   where a display that is waiting is, and /devices/<id>/edit changes that afterwards. They
+   are the only routes here that write anything, so they carry a second check on top of
+   the gate — see same-origin? — and they are the reason the registry is no longer
+   read-only at runtime (server.devices).
 
    The work behind the routes lives in the six server.* namespaces: devices (the
    registry), render (the screens and their caches), archive (the rolling 24h disk
    archive), telemetry (what the devices report about themselves), auth (the admin
-   password gate), aliases (the readable symlinks beside the id-named directories on
+   gate), aliases (the readable symlinks beside the id-named directories on
    disk), and pages (the HTML)."
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
@@ -77,12 +77,10 @@
    :body    body})
 
 (defn- redirect
-  "303 See Other, so the browser follows a POSTed login with a GET."
-  ([location] (redirect location nil))
-  ([location set-cookie]
-   {:status  303
-    :headers (cond-> {"Location" location}
-               set-cookie (assoc "Set-Cookie" set-cookie))}))
+  "303 See Other, so the browser follows a POSTed form with a GET."
+  [location]
+  {:status  303
+   :headers {"Location" location}})
 
 (defn- query-param
   "The value of query-string key `k`, percent-decoded, or nil. Repeated keys (?day=a&day=a)
@@ -389,88 +387,31 @@
         {:status 404}))
     {:status 404}))
 
-;; --- Admin session ----------------------------------------------------------------------
+;; --- The admin gate -------------------------------------------------------------------
 
 (defn- gated
-  "Wraps one of the human pages behind the admin session: served as normal to a request
-   carrying a valid session cookie (or when no password is configured at all), otherwise
-   a redirect to /login remembering where it was going.
+  "Serves one of the human pages if the request gets past the gate (see auth/state), and
+   otherwise explains why not. `page-fn` is handed the gate state, which is what the pages
+   show in their corner (the 'auth disabled' pill, the LAN pill, or a sign-out link), so
+   the token is checked once per request rather than once per question about it.
 
-   `page-fn` is a thunk rather than a value so an unauthenticated request costs nothing —
-   a device page re-reads a log file off disk and / walks the render caches, and neither should
-   happen for a caller that isn't going to see the result."
+   It's a fn rather than a value so a refused request costs nothing — a device page
+   re-reads a log file off disk and / walks the render caches, and neither should happen
+   for a caller that isn't going to see the result.
+
+   There is no redirect to a sign-in page here, because there is no sign-in page here:
+   Cloudflare Access does the signing in, *before* a request reaches this server. A
+   request arriving without a token is one Access didn't stand in front of — the LAN
+   without $ADMIN_TRUST_LAN, or a path or hostname the Access application doesn't cover —
+   and sending it to a login of ours would be the very fallback this replaced."
   [request page-fn]
-  (if (auth/authenticated? request)
-    (page-fn)
-    (redirect (auth/login-url request))))
-
-(defn- auth-state
-  "How this request is getting past the gate, for the pill the pages show: :open (no
-   password configured at all), :lan (exempt because it came from the home network), or
-   :session (it presented a cookie, so there's something to log out of)."
-  [request]
-  (cond
-    (not (auth/enabled?))       :open
-    (auth/trusted-peer? request) :lan
-    :else                        :session))
-
-(defn- login-page
-  "The form itself. Already logged in, exempt, or nothing to log into → straight through to
-   the destination, so a bookmarked /login isn't a dead end. On a connection that would
-   carry the password in the clear, the form is replaced by the reason why — better than
-   letting somebody type it and only then refusing."
-  [request]
-  (let [next-path (auth/safe-next (query-param request "next"))]
-    (cond
-      (auth/authenticated? request) (redirect next-path)
-      (auth/cleartext-login? request)
-      (assoc (html-response (pages/login next-path :insecure)) :status 403)
-      :else
-      (html-response (pages/login next-path (when (auth/misconfigured?) :misconfigured))))))
-
-(defn- login-submit
-  "Checks a submitted password. A success replaces whatever cookie the caller had with a
-   fresh session and redirects on; a failure re-renders the form with a 401, and enough
-   of them trips auth/locked-out? (which is checked first, so the cooldown can't be
-   spent by guessing during it)."
-  [request]
-  (let [params    (auth/form-params (some-> (:body request) slurp))
-        next-path (auth/safe-next (get params "next"))]
-    (cond
-      ;; Nothing to log into: the GET already redirects, so this is only reachable by
-      ;; posting to it directly. Send it the same way rather than failing a check that
-      ;; can't succeed.
-      (not (auth/enabled?))
-      (redirect next-path)
-
-      ;; Refused before the password is even looked at, so a cleartext attempt doesn't
-      ;; count against the throttle and — more to the point — a password that has already
-      ;; crossed the wire in the clear is never treated as usable.
-      (auth/cleartext-login? request)
-      (do (log/warn (str "Refused a login over an unencrypted connection from "
-                      (:remote-addr request)))
-        (assoc (html-response (pages/login next-path :insecure)) :status 403))
-
-      ;; Ahead of the throttle: a broken admin.env isn't the caller's fault, and telling
-      ;; them "wrong password" for an hour while they retype a correct one is the worst
-      ;; version of this.
-      (auth/misconfigured?)
-      (assoc (html-response (pages/login next-path :misconfigured)) :status 500)
-
-      (auth/locked-out?)
-      (do (log/warn "Admin login attempt during failed-login cooldown")
-        (assoc (html-response (pages/login next-path :locked)) :status 429))
-
-      (auth/check-password! (get params "password"))
-      (do (log/info "Admin login succeeded")
-        (redirect next-path (auth/login-cookie request)))
-
-      :else
-      (do (log/warn "Admin login failed — wrong password")
-        (assoc (html-response (pages/login next-path :bad-password)) :status 401)))))
-
-(defn- logout-response [request]
-  (redirect "/login" (auth/logout-cookie request)))
+  (let [state (auth/state request)]
+    (if (auth/allowed? state)
+      (page-fn state)
+      (do (log/warn (str "Refused " (:uri request) " from " (:remote-addr request)
+                      " — " (name state)))
+        (assoc (html-response (pages/access-denied state))
+          :status (if (= state :misconfigured) 503 403))))))
 
 ;; --- The registry forms -----------------------------------------------------------------
 
@@ -480,11 +421,13 @@
    Browsers send `Origin` on every POST, cross-site ones included, so comparing it against
    the origin we were reached on is enough to stop a form on someone else's page from
    submitting here with the viewer's ambient credentials. That matters most in the
-   $ADMIN_TRUST_LAN case, which is precisely where the session gate isn't standing in the
-   way: a LAN request needs no cookie, so without this a page in a browser on the home
-   network could register a display. A missing Origin is let through — that's a non-browser
+   $ADMIN_TRUST_LAN case, which is precisely where the gate isn't standing in the way: a
+   LAN request needs no token, so without this a page in a browser on the home network
+   could configure a display. Through the tunnel it matters too — Cloudflare Access signs
+   the browser in with a cookie, and a cookie is exactly the kind of ambient credential a
+   cross-site form would borrow. A missing Origin is let through — that's a non-browser
    client (curl, a script), which has no ambient credentials to be borrowed in the first
-   place, and which can present the password itself if the gate is on.
+   place.
 
    Both sides of the comparison come from the same request's headers, so a forged Host
    forges them equally and gains nothing; the attack this stops is a real browser, which
@@ -494,13 +437,13 @@
     (or (nil? origin) (= origin (base-url request nil)))))
 
 (defn- registry-post
-  "Runs a registry-mutating POST behind both gates it needs: the admin session, and the
-   same-origin check the session alone doesn't cover."
+  "Runs a registry-mutating POST behind both gates it needs: the admin gate, and the
+   same-origin check the gate alone doesn't cover."
   [request f]
-  (gated request #(if (same-origin? request)
-                    (f)
-                    (do (log/warn (str "Refused a cross-origin POST to " (:uri request)))
-                      (text-response 403 "bad origin\n")))))
+  (gated request (fn [_] (if (same-origin? request)
+                           (f)
+                           (do (log/warn (str "Refused a cross-origin POST to " (:uri request)))
+                             (text-response 403 "bad origin\n"))))))
 
 (defn- sync-aliases!
   "Refreshes the readable symlinks beside the id-named archive/ and logs/ directories (see
@@ -513,9 +456,18 @@
     (aliases/sync! (archive/root) entries)
     (aliases/sync! (telemetry/root) entries)))
 
+(defn- form-params
+  "Parses an application/x-www-form-urlencoded body into a map of decoded params. A body
+   with no `=` in it decodes to a string rather than a map (an empty one to \"\"), so
+   anything that isn't a map becomes {} and every caller simply misses its key. Repeated
+   keys decode to a vector of values; form-field deals with those."
+  [body]
+  (let [params (codec/form-decode (or body ""))]
+    (if (map? params) params {})))
+
 (defn- form-field
   "One submitted form value as a string, or nil. Repeated keys decode to a vector (see
-   auth/form-params), so this takes the first — a hand-written POST with two lat fields
+   form-params), so this takes the first — a hand-written POST with two lat fields
    reaches the parsers as one value or none, never as a collection."
   [params k]
   (let [v (get params k)]
@@ -529,7 +481,7 @@
    given (after parsing) and what the form is re-rendered with when it's refused — so what
    somebody typed survives the round trip rather than being blanked by their own typo."
   [body]
-  (let [params (auth/form-params body)]
+  (let [params (form-params body)]
     (into {} (map (fn [k] [k (form-field params k)])) ["name" "lat" "lon" "hours"])))
 
 (defn- form-number
@@ -617,12 +569,12 @@
    provisional has exactly one page — the configure form. Neither set overlaps, so
    /devices/<id> is a 404 for a display that hasn't been configured yet, and
    /devices/<id>/configure is a 404 for one that has."
-  [uri request]
+  [uri request gate-state]
   (let [[_ device-id sub file] (path-segments uri)]
     (if-let [device (and device-id (devices/by-id device-id))]
       (cond
         (nil? sub)
-        (html-response (pages/status device (query-param request "day") (auth-state request)))
+        (html-response (pages/status device (query-param request "day") gate-state))
 
         (and (= sub "edit") (nil? file))
         (html-response (pages/edit-device device nil nil))
@@ -665,31 +617,28 @@
     (let [get?  (= :get request-method)
           post? (= :post request-method)]
       (cond
-        ;; Device API and health check: never gated by the admin session — a display
-        ;; can't log in, and authenticates by registered MAC + Access-Token instead.
+        ;; Device API and health check: never gated — a display can't sign in, and
+        ;; authenticates by registered MAC + Access-Token instead. Cloudflare Access must
+        ;; leave these paths alone too (a Bypass application), or the tunneled display gets
+        ;; a sign-in page where it expected JSON.
         (and get? (= uri "/health"))                  (text-response 200 "ok\n")
         (and get? (= uri "/api/display"))             (display-response request fallback-base)
         (and get? (= uri "/api/setup"))               (setup-response request fallback-base)
         (and post? (= uri "/api/log"))                (log-response request)
-        ;; The admin session: the form is the one human page that can't be gated.
-        (and get? (= uri "/login"))                   (login-page request)
-        (and post? (= uri "/login"))                  (login-submit request)
-        (and post? (= uri "/logout"))                 (logout-response request)
-        ;; Human pages, behind that session. Two of them: the index, and everything
-        ;; per-display under /devices/<id>/….
-        (and get? (= uri "/"))                        (gated request #(html-response (pages/home (auth-state request))))
+        ;; Human pages, behind the gate (Cloudflare Access, checked by server.auth). Two of
+        ;; them: the index, and everything per-display under /devices/<id>/….
+        (and get? (= uri "/"))                        (gated request #(html-response (pages/home %)))
         ;; The collection URL of that hierarchy: / already *is* the list of displays, so
         ;; truncating /devices/<id> back to its parent should land on it rather than
         ;; 404. A redirect rather than a second copy of the page, so the index keeps one
         ;; canonical URL and `crumbs` has one "/" to point at. Ungated on purpose — the
-        ;; response is a constant, so it discloses nothing that a login would protect.
+        ;; response is a constant, so it discloses nothing that the gate would protect.
         (and get? (#{"/devices" "/devices/"} uri))    (redirect "/")
-        (and get? (str/starts-with? uri "/devices/")) (gated request #(device-page-response uri request))
+        (and get? (str/starts-with? uri "/devices/")) (gated request #(device-page-response uri request %))
         (and post? (str/starts-with? uri "/devices/"))
         (registry-post request #(device-post-response uri request))
-        ;; /images/* is the display's own fetch, so it stays outside the session gate —
-        ;; and the gated pages embed the same URLs, which the browser then loads with no
-        ;; cookie of interest. What's reachable there is one rendered screen per device,
+        ;; /images/* is the display's own fetch, so it stays outside the gate — and
+        ;; the gated pages embed the same URLs, which the browser loads alongside them. What's reachable there is one rendered screen per device,
         ;; named by a content hash we have to be holding right now — the live render or the
         ;; copy the display downloaded — plus the one static logo /api/setup hands out.
         (and get? (= uri "/images/setup-logo.png")) (setup-logo-response)

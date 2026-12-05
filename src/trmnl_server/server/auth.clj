@@ -1,264 +1,270 @@
 (ns trmnl-server.server.auth
-  "The admin password gate in front of the human-facing pages (/ and /devices/<id>/…).
+  "The gate in front of the human-facing pages (/ and /devices/<id>/…). The sign-in itself
+   is **Cloudflare Access**, not this server: Access sits in front of trmnl.kluft.io, logs
+   the visitor in (e-mail one-time PIN or an identity provider), and forwards each request
+   it lets through with a signed JWT in the `Cf-Access-Jwt-Assertion` header. What this
+   namespace does is *check that token*, rather than trusting that Access is there.
 
-   One password, no users: the server is a household dashboard that happens to be
-   reachable from the internet, and the thing worth gating is read-only telemetry.
+   That check is the point. Without it the server would be relying on a dashboard setting
+   somewhere else: an Access application deleted, a path rule that doesn't cover a new
+   route, or a second hostname added to the tunnel would each leave the pages — including
+   the forms that move a display to another town — open to the internet with nothing to
+   notice. With it, every one of those mistakes fails *closed*: a request through the
+   tunnel without a valid token for this application gets a 403.
 
-   It is stored **salted and hashed**, never in the clear: $ADMIN_PASSWORD_HASH holds a
-   self-describing `pbkdf2-sha256$<iterations>$<salt>$<hash>` string, read once at startup.
-   An env var rather than a file because the systemd unit is checked into this repo and
-   overwritten on every deploy, so the secret has to live somewhere deploy.clj never
-   touches — `admin.env`, pulled in by the unit's optional EnvironmentFile (see
-   deploy/admin.env.example), and written by `bb set-password.clj`. Nothing configured
-   means no gate, with a warning at startup and an 'auth disabled' pill on the device page:
-   running from source is a legitimate state, the same way a missing devices.edn is, but a
-   production deploy that lost its env file shouldn't be able to quietly stop asking.
+   A token is valid when it is RS256-signed by one of the team's current keys (fetched from
+   `https://<team>/cdn-cgi/access/certs` and cached, see key-for), its `iss` is that team,
+   its `aud` contains this application's Audience tag, and it hasn't expired. Both values
+   come from the environment — `$CF_ACCESS_TEAM_DOMAIN` and `$CF_ACCESS_AUD`, in access.env
+   on the Pi (see deploy/access.env.example). Neither is a secret: the team domain is in
+   every sign-in redirect and the tag is inside every token. Anyone can *read* a token; only
+   Cloudflare can sign one.
 
-   A session is a signed cookie, not a server-side session table: `<expiry>.<hmac>`,
-   HMAC-SHA256 over the expiry with a key derived from that stored hash string. Two
-   consequences, both wanted — sessions survive a restart (this service is redeployed
-   often, and being logged out by every `bb deploy.clj` would train you to pick a
-   short password), and re-setting the password draws a fresh salt and so invalidates
-   every outstanding session without anything having to be revoked.
+   The home network is still exempt when $ADMIN_TRUST_LAN is set, judged on the TCP peer
+   address (see lan-peer?): the hallway display's owner reaches the same server over plain
+   http on the LAN, where there is no Cloudflare in the path to sign anybody in.
 
-   The device API is untouched by all of this: /api/*, /images/* and /health stay
-   open, since a display cannot do an interactive login. They have their own
-   authentication — the registered MAC plus the Access-Token issued by /api/setup."
-  (:require [clojure.string :as str]
-            [clojure.tools.logging :as log]
-            [ring.util.codec :as codec])
-  (:import [java.nio.charset StandardCharsets]
-           [java.security MessageDigest SecureRandom]
-           [java.util Base64]
-           [javax.crypto Mac SecretKeyFactory]
-           [javax.crypto.spec PBEKeySpec SecretKeySpec]))
+   Three configuration states, as before this replaced a password:
+   - **neither variable set** → no gate, with a WARN at startup and an 'auth disabled' pill.
+     Running from source is a legitimate state, the same way a missing devices.edn is.
+   - **set but unreadable** (one missing, or not the right shape) → enabled and broken: the
+     pages stay shut except from the LAN, the service stays up so the displays keep
+     updating, and an ERROR says why.
+   - **both set** → every request that isn't an exempt LAN peer needs a valid token.
 
-(def ^:private cookie-name "trmnl_session")
+   The device API is untouched by all of this: /api/*, /images/* and /health stay outside
+   the gate — and outside Access, through a Bypass application on those paths — since a
+   display cannot sign in. They authenticate by registered MAC plus the Access-Token issued
+   by /api/setup (an unrelated thing that happens to share a word)."
+  (:require [clojure.data.json :as json]
+            [clojure.string :as str]
+            [clojure.tools.logging :as log])
+  (:import [java.math BigInteger]
+           [java.net URI]
+           [java.net.http HttpClient HttpRequest HttpResponse HttpResponse$BodyHandlers]
+           [java.nio.charset StandardCharsets]
+           [java.security KeyFactory PublicKey Signature]
+           [java.security.spec RSAPublicKeySpec]
+           [java.time Duration]
+           [java.util Base64]))
 
-(def ^:private session-ttl-ms
-  "How long a login lasts. Long, on purpose: this gates a wall-dashboard's status page
-   from a phone, and re-typing a 24-character random password weekly is how you end up
-   with a four-character one."
-  (* 30 24 60 60 1000))
+;; nil when Access isn't configured at all; {:problem "..."} when it's configured but
+;; unusable; otherwise {:team-domain :aud :issuer :certs-url}.
+(defonce ^:private config (atom nil))
 
-;; {:encoded "<the raw $ADMIN_PASSWORD_HASH string>", :parsed {:iterations :salt :hash}}.
-;; The encoded string is kept because it doubles as the session signing key (see hmac-hex);
-;; :parsed is nil when the variable is set but unreadable, which enabled? and
-;; misconfigured? then tell apart.
-(defonce ^:private credential (atom nil))
-
-;; $ADMIN_TRUST_LAN — exempt requests coming from the home network from the login. Off by
-;; default; see trusted-peer?.
+;; $ADMIN_TRUST_LAN — exempt requests coming from the home network. Off by default; see
+;; trusted-peer?.
 (defonce ^:private trust-lan? (atom false))
 
-;; $ADMIN_REQUIRE_TLS_LOGIN — refuse to accept a password over an unencrypted connection.
-;; On by default; see cleartext-login?.
-(defonce ^:private require-tls-login? (atom true))
+(def ^:private team-domain-pattern
+  "Every Access team lives under cloudflareaccess.com. Matching it exactly, rather than
+   accepting any host, is what keeps a typo — or an edit — in access.env from pointing the
+   key fetch, and so the whole trust decision, at somebody else's server."
+  #"[a-z0-9][a-z0-9-]*\.cloudflareaccess\.com")
+
+(def ^:private aud-pattern
+  "The Application Audience (AUD) tag, as the dashboard shows it — 64 hex characters at the
+   time of writing, matched loosely so a format change doesn't lock the pages."
+  #"[A-Za-z0-9]{16,256}")
+
+(defn- now-ms [] (System/currentTimeMillis))
 
 (defn- utf8 ^bytes [^String s]
   (String/.getBytes s StandardCharsets/UTF_8))
 
-;; --- Password hashing -------------------------------------------------------------------
+(defn- b64url
+  "Decodes base64url, padded or not — JWTs and JWKs leave the padding off, which Java's URL
+   decoder accepts."
+  ^bytes [^String s]
+  (.decode (Base64/getUrlDecoder) s))
 
-(def ^:private pbkdf2-iterations
-  "Deliberately below OWASP's 600k floor for PBKDF2-HMAC-SHA256, because the machine that
-   has to verify it is a **Raspberry Pi 3 Model B** from 2016. Measured on that Pi with
-   jshell: 50k → 575ms, 100k → 1.1s, 600k → **5.4s**. 600k would mean a five-second login
-   and, worse, five free CPU-seconds per unauthenticated request for the handful the
-   throttle lets through each minute.
+;; --- The team's signing keys ------------------------------------------------------------
 
-   100k (~1.1s there, ~10ms on a dev Mac) is the compromise. What makes that acceptable
-   isn't the iteration count: it's that set-password.clj enforces a 12-character floor, so
-   the password has enough entropy that offline cracking is hopeless at any iteration
-   count, while a *weak* password wouldn't be saved by 600k either. The count is stored
-   *in* each hash, so a future Pi can raise it without invalidating what's already set.
+;; {:keys {kid PublicKey}, :fetched-at ms of the last successful fetch, :attempted-at ms of
+;; the last attempt}. Replaced whole on each successful fetch, so a key Cloudflare has
+;; retired stops being accepted at the next refresh rather than living until a restart.
+(defonce ^:private jwks (atom {:keys {} :fetched-at 0 :attempted-at 0}))
 
-   Cost is paid only on a real login attempt, and only on the ones the throttle lets
-   through — locked-out? is checked before any hashing happens."
-  100000)
+(def ^:private refetch-min-ms
+  "Floor between fetches. An unknown `kid` triggers a refetch — that's how a key rotation
+   gets picked up — and since a `kid` is just a field anyone can put in a token, this is
+   what stops a stream of made-up ones turning into a stream of requests to Cloudflare."
+  60000)
 
-(def ^:private pbkdf2-key-bits 256)
-(def ^:private salt-bytes 16)
+(def ^:private keys-max-age-ms
+  "How long a fetched key set is used before it is re-checked even though nothing asked
+   for a new one. Cloudflare rotates keys every few weeks and keeps the old one valid for a
+   while after, so a day is far inside that, and is about catching a retired key."
+  (* 24 60 60 1000))
 
-(def ^:private hash-pattern
-  #"pbkdf2-sha256\$(\d{1,9})\$([A-Za-z0-9+/=]{1,128})\$([A-Za-z0-9+/=]{1,128})")
+(defonce ^:private http-client
+  (delay (-> (HttpClient/newBuilder)
+           (.connectTimeout (Duration/ofSeconds 5))
+           (.build))))
 
-;; Plain interop rather than the qualified-method form used elsewhere: every receiver here
-;; comes straight from a constructor or a static method, so the compiler already knows its
-;; type and none of these calls reflect.
-(defn- pbkdf2 ^bytes [^String password ^bytes salt iterations]
-  (-> (SecretKeyFactory/getInstance "PBKDF2WithHmacSHA256")
-    (.generateSecret
-      (PBEKeySpec. (.toCharArray password) salt (int iterations) (int pbkdf2-key-bits)))
-    (.getEncoded)))
+(defn- rsa-key
+  "A JWK as a PublicKey, or nil when it isn't an RSA one."
+  ^PublicKey [{:strs [kty n e]}]
+  (when (and (= kty "RSA") (string? n) (string? e))
+    (.generatePublic (KeyFactory/getInstance "RSA")
+      (RSAPublicKeySpec. (BigInteger. (int 1) (b64url n)) (BigInteger. (int 1) (b64url e))))))
 
-(defn- b64 [^bytes raw] (.encodeToString (Base64/getEncoder) raw))
-(defn- unb64 ^bytes [^String s] (.decode (Base64/getDecoder) s))
+(defn- fetch-keys
+  "GETs the team's JWKS and returns {kid PublicKey}. Throws on anything but a 200."
+  [certs-url]
+  (let [request  (-> (HttpRequest/newBuilder (URI/create certs-url))
+                   (.timeout (Duration/ofSeconds 5))
+                   (.GET)
+                   (.build))
+        response (HttpClient/.send @http-client request (HttpResponse$BodyHandlers/ofString))]
+    (when-not (= 200 (HttpResponse/.statusCode response))
+      (throw (ex-info (str "HTTP " (HttpResponse/.statusCode response))
+               {:url certs-url})))
+    (into {}
+      (for [jwk   (get (json/read-str (str (HttpResponse/.body response))) "keys")
+            :let  [kid (get jwk "kid")
+                   key (try (rsa-key jwk) (catch Exception _ nil))]
+            :when (and (string? kid) key)]
+        [kid key]))))
 
-(defn hash-password
-  "Salts and hashes a password into the single self-describing string that goes in
-   admin.env: `pbkdf2-sha256$<iterations>$<salt>$<hash>`, base64 for the two byte fields.
-   The salt is 16 fresh bytes from SecureRandom, so setting the same password twice gives
-   two different strings — and re-setting it invalidates every session, since the encoded
-   string is also the session signing key.
+(defn- refresh-keys!
+  "Fetches the key set, unless another thread did within refetch-min-ms. Best-effort: on a
+   failure the previous keys stay in use (Cloudflare being unreachable is no reason to
+   start refusing tokens it signed an hour ago), and the failure is a WARN."
+  [{:keys [certs-url]}]
+  (locking jwks
+    (when (> (- (now-ms) (:attempted-at @jwks)) refetch-min-ms)
+      (swap! jwks assoc :attempted-at (now-ms))
+      (try
+        (let [fetched (fetch-keys certs-url)]
+          (if (seq fetched)
+            (do (swap! jwks assoc :keys fetched :fetched-at (now-ms))
+              (log/info (str "Cloudflare Access: loaded " (count fetched) " signing key(s)")))
+            (log/warn (str "Cloudflare Access: " certs-url " returned no usable keys"))))
+        (catch Exception e
+          (log/warn (str "Cloudflare Access: could not fetch signing keys from " certs-url
+                      " — " (or (ex-message e) (class e)))))))))
 
-   Called by `main --hash-password` (and so by set-password.clj), never by the server
-   itself: it is the only writer of this format, which is what keeps the algorithm from
-   drifting between the thing that writes hashes and the thing that checks them."
-  [password]
-  (let [salt (byte-array salt-bytes)]
-    (.nextBytes (SecureRandom.) salt)
-    (str "pbkdf2-sha256$" pbkdf2-iterations "$" (b64 salt) "$"
-      (b64 (pbkdf2 password salt pbkdf2-iterations)))))
+(defn- key-for
+  "The public key a token names by its `kid`, refreshing the cached set first when it's
+   missing that kid or is older than keys-max-age-ms — both rate-limited by refresh-keys!.
+   nil when no such key can be found, which fails the token."
+  [cfg kid]
+  (let [{:keys [keys fetched-at]} @jwks]
+    (when (or (not (contains? keys kid))
+            (> (- (now-ms) fetched-at) keys-max-age-ms))
+      (refresh-keys! cfg))
+    (get (:keys @jwks) kid)))
 
-(defn- parse-hash
-  "Splits an encoded hash back into its parts, or nil if it isn't one. nil is a
-   configuration error, not a wrong password — see load!."
-  [encoded]
-  (when-let [[_ iterations salt hash] (re-matches hash-pattern (str encoded))]
-    (try
-      {:iterations (parse-long iterations) :salt (unb64 salt) :hash (unb64 hash)}
-      (catch Exception _ nil))))
+;; --- Verifying a token ------------------------------------------------------------------
+
+(def ^:private clock-skew-s
+  "Leeway on exp/nbf for the Pi's clock disagreeing with Cloudflare's."
+  60)
+
+(def ^:private max-token-chars
+  "Anything longer isn't a token Cloudflare issued, and isn't worth decoding."
+  16384)
+
+(defn- decode-json [^String part]
+  (json/read-str (String. (b64url part) StandardCharsets/UTF_8)))
+
+(defn- signature-ok? [^PublicKey key ^String signed-part ^String signature]
+  (let [verifier (doto (Signature/getInstance "SHA256withRSA")
+                   (.initVerify key)
+                   (.update (utf8 signed-part)))]
+    (.verify verifier (b64url signature))))
+
+(defn- claims-ok?
+  "The checks that make a correctly-signed token valid *here*: issued by this team, for
+   this application, and current. The signature alone only proves Cloudflare issued it — to
+   some application, possibly another of yours (the SSH one, say), at some point."
+  [cfg claims]
+  (let [now-s (quot (now-ms) 1000)
+        aud   (get claims "aud")
+        exp   (get claims "exp")
+        nbf   (get claims "nbf")]
+    (and (= (:issuer cfg) (get claims "iss"))
+      (boolean (some #{(:aud cfg)} (if (string? aud) [aud] (when (sequential? aud) aud))))
+      (number? exp)
+      (> (+ exp clock-skew-s) now-s)
+      (or (nil? nbf) (and (number? nbf) (<= nbf (+ now-s clock-skew-s)))))))
+
+(defn- verified-claims
+  "A token's claims when it's valid for this application, else nil — never an exception:
+   a malformed token is just a token that doesn't pass.
+
+   The algorithm is pinned to RS256 *before* anything else is believed. A JWT names its own
+   algorithm, and the classic forgery is a token that says `none`, or an HMAC keyed on the
+   public key; neither gets past a check that only ever runs RSA."
+  [cfg token]
+  (try
+    (when (and (string? token) (< (count token) max-token-chars))
+      (let [[header-part payload-part signature :as parts] (str/split token #"\." -1)]
+        (when (= 3 (count parts))
+          (let [header (decode-json header-part)
+                kid    (get header "kid")]
+            (when (and (= "RS256" (get header "alg")) (string? kid))
+              (when-let [key (key-for cfg kid)]
+                (when (signature-ok? key (str header-part "." payload-part) signature)
+                  (let [claims (decode-json payload-part)]
+                    (when (and (map? claims) (claims-ok? cfg claims))
+                      claims)))))))))
+    (catch Exception _ nil)))
 
 ;; --- Configuration ----------------------------------------------------------------------
 
-(defn load!
-  "Reads $ADMIN_PASSWORD_HASH into the gate. Called from server/start! alongside the other
-   startup loads. Unset leaves the pages open — see the namespace docstring.
-
-   Set but unparseable is treated as *enabled and broken* rather than either extreme: the
-   pages stay shut (failing open would silently unprotect them, and the whole point of the
-   variable is that somebody meant to protect them), the service stays up (failing hard
-   would take the displays down over a typo in an admin password), and the login page says
-   so. The ERROR here is the diagnosis, since the device page is behind the very gate that's
-   broken."
-  []
-  (let [flag    (fn [name default]
-                  (if-let [v (some-> (System/getenv name) str/trim str/lower-case not-empty)]
-                    (contains? #{"true" "1" "yes"} v)
-                    default))
-        encoded (some-> (System/getenv "ADMIN_PASSWORD_HASH") str/trim not-empty)]
-    (reset! credential (when encoded {:encoded encoded :parsed (parse-hash encoded)}))
-    (reset! trust-lan? (flag "ADMIN_TRUST_LAN" false))
-    (reset! require-tls-login? (flag "ADMIN_REQUIRE_TLS_LOGIN" true))
-    ;; Logged unconditionally, at INFO, because both change who can see the pages and the
-    ;; only other place that's visible is a pill on a page you may not be able to reach.
-    (log/info (str "Admin gate: trust-LAN=" @trust-lan?
-                " require-TLS-login=" @require-tls-login?))
+(defn- read-config
+  "Builds the config atom's value from the two variables. See the namespace docstring for
+   the three states."
+  [team-domain aud]
+  (let [domain (some-> team-domain str/lower-case (str/replace #"^https?://|/+$" ""))]
     (cond
-      (:parsed @credential)
-      (log/info "Admin password hash loaded — the human pages require a login.")
+      (and (nil? domain) (nil? aud))
+      nil
 
-      encoded
-      (log/error (str "$ADMIN_PASSWORD_HASH is set but is not a valid "
-                   "pbkdf2-sha256$<iterations>$<salt>$<hash> string. No login can succeed "
-                   "until it is fixed — regenerate it with `bb set-password.clj`."))
+      (not (and domain (re-matches team-domain-pattern domain)))
+      {:problem (str "$CF_ACCESS_TEAM_DOMAIN must be your team's <name>.cloudflareaccess.com, "
+                  "got " (pr-str team-domain))}
+
+      (not (and aud (re-matches aud-pattern aud)))
+      {:problem (str "$CF_ACCESS_AUD must be the application's Audience (AUD) tag, got "
+                  (pr-str aud))}
 
       :else
-      (do
-        (when (System/getenv "ADMIN_PASSWORD")
-          (log/warn (str "$ADMIN_PASSWORD is set but is no longer used — the password is "
-                      "now stored salted and hashed in $ADMIN_PASSWORD_HASH. Run "
-                      "`bb set-password.clj` to convert it.")))
-        (log/warn (str "No $ADMIN_PASSWORD_HASH — / and every /devices/ page are open to anyone "
-                    "who can reach this server, including the forms that register a display and "
-                    "move an existing one. Run `bb set-password.clj` to require a login."))))))
+      {:team-domain domain
+       :aud         aud
+       :issuer      (str "https://" domain)
+       :certs-url   (str "https://" domain "/cdn-cgi/access/certs")})))
 
-(defn enabled?
-  "Whether a password is configured at all — including one that's configured wrongly, which
-   still means somebody meant these pages to be shut. Also what the device page reads to show its
-   'auth disabled' pill."
+(defn load!
+  "Reads the Access configuration and $ADMIN_TRUST_LAN. Called from server/start!
+   alongside the other startup loads. When Access is configured, the signing keys are
+   fetched in the background, so the first visitor doesn't wait on it and a slow network
+   at boot doesn't hold up the displays' first polls."
   []
-  (some? @credential))
+  (let [env (fn [k] (some-> (System/getenv k) str/trim not-empty))
+        cfg (read-config (env "CF_ACCESS_TEAM_DOMAIN") (env "CF_ACCESS_AUD"))]
+    (reset! config cfg)
+    (reset! trust-lan? (contains? #{"true" "1" "yes"}
+                         (some-> (env "ADMIN_TRUST_LAN") str/lower-case)))
+    (log/info (str "Admin gate: trust-LAN=" @trust-lan?))
+    (when (env "ADMIN_PASSWORD_HASH")
+      (log/warn (str "$ADMIN_PASSWORD_HASH is set but no longer used — the pages are now "
+                  "signed in through Cloudflare Access. Remove admin.env.")))
+    (cond
+      (nil? cfg)
+      (log/warn (str "No $CF_ACCESS_TEAM_DOMAIN / $CF_ACCESS_AUD — / and every /devices/ page "
+                  "are open to anyone who can reach this server, including the forms that "
+                  "configure a display and move an existing one."))
 
-(defn misconfigured?
-  "Whether a password is configured but unreadable, so no login can possibly succeed. Only
-   the login page cares: it's the difference between 'you typed it wrong' and 'nobody can
-   get in until admin.env is fixed'."
-  []
-  (and (some? @credential) (nil? (:parsed @credential))))
+      (:problem cfg)
+      (log/error (str "Cloudflare Access is misconfigured, so the pages are shut to everything "
+                   "but an exempt LAN: " (:problem cfg)))
 
-;; --- Session tokens ---------------------------------------------------------------------
-
-(defn- hmac-hex
-  "HMAC-SHA256 of `payload`, hex, keyed on the stored credential — the whole encoded hash
-   string, salt and all. Which is the good half of hashing at rest arriving for free: the
-   signing key is now derived from a value that isn't the password, so the cookie can't be
-   a password oracle even in principle, and re-setting the password draws a fresh salt and
-   invalidates every outstanding session."
-  [^String payload]
-  (let [key (SecretKeySpec. (utf8 (str "trmnl-server/session/v1\0" (:encoded @credential)))
-              "HmacSHA256")
-        mac (doto (Mac/getInstance "HmacSHA256") (.init key))]
-    (apply str (map #(format "%02x" %) (.doFinal mac (utf8 payload))))))
-
-(defn- issue-token []
-  (let [expiry (str (+ (System/currentTimeMillis) session-ttl-ms))]
-    (str expiry "." (hmac-hex expiry))))
-
-(defn- valid-token?
-  "Whether a cookie value is one we signed and hasn't expired. The expiry is carried in
-   the clear and covered by the signature, so it can't be edited forward."
-  [token]
-  (boolean
-    (when-let [[expiry signature] (some-> token not-empty (str/split #"\." 2))]
-      (when-let [expires-at (parse-long expiry)]
-        (and (> expires-at (System/currentTimeMillis))
-          (MessageDigest/isEqual (utf8 (str signature)) (utf8 (hmac-hex expiry))))))))
-
-;; --- Failed-login throttle --------------------------------------------------------------
-
-(def ^:private max-failures 5)
-(def ^:private lockout-ms 60000)
-
-;; Consecutive failed logins, and when the last one was. Deliberately global rather than
-;; per-IP: the login form is internet-reachable and behind a tunnel that rewrites the
-;; source address anyway, so per-IP counting would be both spoofable and wrong. The
-;; trade-off is that someone hammering the form can keep *you* out too — of a read-only
-;; status page, for a minute at a time, while the displays keep updating regardless.
-(defonce ^:private failures (atom {:count 0 :last 0}))
-
-(defn locked-out?
-  "Whether the login form is in its cooldown. Once max-failures is reached, each further
-   wrong password re-arms it, so the sustained rate settles at one attempt per minute."
-  []
-  (let [{:keys [count last]} @failures]
-    (and (>= count max-failures)
-      (< (- (System/currentTimeMillis) last) lockout-ms))))
-
-(defn- note-failure! []
-  (swap! failures #(-> % (update :count inc) (assoc :last (System/currentTimeMillis)))))
-
-(defn- note-success! []
-  (reset! failures {:count 0 :last 0}))
-
-(defn check-password!
-  "Checks a submitted password against the stored hash and records the attempt for the
-   throttle. Re-derives PBKDF2 with the stored salt and iteration count, then compares in
-   constant time.
-
-   The caller checks locked-out? first, which is what keeps this — the one deliberately
-   expensive thing the server does — from being a way to burn the Pi's CPU from the
-   internet: at most a handful of derivations get run before the cooldown starts refusing
-   them outright."
-  [candidate]
-  (let [{:keys [salt hash iterations]} (:parsed @credential)
-        ok                             (and (some? hash)
-                                         (string? candidate)
-                                         (MessageDigest/isEqual hash (pbkdf2 candidate salt iterations)))]
-    (if ok (note-success!) (note-failure!))
-    ok))
-
-;; --- Cookies and requests ---------------------------------------------------------------
-
-(defn- cookie-value
-  "The value of one cookie from the request's Cookie header, or nil."
-  [request name]
-  (some->> (get-in request [:headers "cookie"])
-    (#(str/split % #";"))
-    (map str/trim)
-    (some #(when (str/starts-with? % (str name "="))
-             (not-empty (subs % (inc (count name))))))))
+      :else
+      (do (log/info (str "Cloudflare Access: pages require a token from " (:team-domain cfg)))
+        (future (refresh-keys! cfg))))))
 
 ;; --- Where the request came from --------------------------------------------------------
 
@@ -284,7 +290,7 @@
    public internet has a peer address of ::1 — measured, not assumed. The intuitive
    'trust localhost' rule would therefore trust the internet and challenge the laptop in
    the next room, which is exactly backwards. Anything unrecognised falls through to
-   'not LAN', so the failure direction is to ask for a password."
+   'not LAN', so the failure direction is to ask for a token."
   [addr]
   (boolean
     (when-let [addr (some-> addr str/trim str/lower-case not-empty)]
@@ -294,107 +300,39 @@
           (re-matches lan-v4-pattern v4)
           (re-matches lan-v6-pattern addr))))))
 
-(defn trusted-peer?
-  "Whether this request is exempt from the login because it came from the home network and
+(defn- trusted-peer?
+  "Whether this request is exempt because it came from the home network and
    $ADMIN_TRUST_LAN says that's good enough. Off unless explicitly turned on: the failure
    mode of getting this wrong is a silent, total bypass from the internet, so it doesn't
    get to happen by default."
   [request]
   (and @trust-lan? (lan-peer? (:remote-addr request))))
 
-(defn authenticated?
-  "Whether this request may see the human pages: no password configured, a trusted LAN
-   peer, or a valid session cookie.
+;; --- The gate ---------------------------------------------------------------------------
 
-   Note the LAN exemption sits *ahead* of the credential, so it still applies when the
-   stored hash is unreadable — from home you can still reach a device page to find out why
-   nobody can log in."
+(defn state
+  "How this request gets past the gate, or why it doesn't. One of:
+
+   - :open — Access isn't configured, so there is no gate.
+   - :lan — an exempt home-network peer.
+   - :access — it carries a valid Access token for this application.
+   - :misconfigured — Access is configured but unusable; refused.
+   - :denied — no valid token; refused.
+
+   The LAN exemption sits *ahead* of the configuration check, so from home you can still
+   reach the pages while access.env is broken. The token is read only from the header
+   Cloudflare sets, never from its CF_Authorization cookie: the header is what Access adds
+   to each request it has let through, and the cookie is the browser's to send anywhere."
   [request]
-  (or (not (enabled?))
-    (trusted-peer? request)
-    (valid-token? (cookie-value request cookie-name))))
+  (let [cfg @config]
+    (cond
+      (nil? cfg)              :open
+      (trusted-peer? request) :lan
+      (:problem cfg)          :misconfigured
+      (verified-claims cfg (get-in request [:headers "cf-access-jwt-assertion"])) :access
+      :else                   :denied)))
 
-(defn- secure-request?
-  "Whether the client reached us over TLS. Read from X-Forwarded-Proto, which cloudflared
-   sets on the tunnel; the other display's owner reaches the same server over plain http
-   on the LAN, so `Secure` can't be set unconditionally — it would make the cookie
-   unusable there."
-  [request]
-  (some-> (get-in request [:headers "x-forwarded-proto"])
-    (str/split #",") first str/trim str/lower-case
-    (= "https")))
-
-(defn- loopback-peer? [addr]
-  (contains? #{"127.0.0.1" "::1" "0:0:0:0:0:0:0:1" "::ffff:127.0.0.1"}
-    (some-> addr str/trim str/lower-case)))
-
-(defn cleartext-login?
-  "Whether accepting a password on this request would mean accepting it in the clear.
-
-   True for a plain-http request from anywhere but this machine — notably a browser on the
-   LAN, where the POST crosses the WiFi unencrypted. False over TLS, and false for
-   loopback, which keeps `clojure -M:serve` usable in development without punching a hole:
-   a request through the tunnel carries X-Forwarded-Proto: https and is already secure by
-   the first test, so it never reaches the loopback exemption.
-
-   Trusting that header here is safe in a way it wouldn't be for authorisation: it decides
-   only whether we'll accept a password the caller is already sending, so forging it buys
-   an attacker nothing they don't already have."
-  [request]
-  (and @require-tls-login?
-    (not (secure-request? request))
-    (not (loopback-peer? (:remote-addr request)))))
-
-(defn- cookie-header [request value max-age-seconds]
-  (str cookie-name "=" value
-    "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" max-age-seconds
-    (when (secure-request? request) "; Secure")))
-
-(defn login-cookie
-  "Set-Cookie value that starts a session for this request."
-  [request]
-  (cookie-header request (issue-token) (quot session-ttl-ms 1000)))
-
-(defn logout-cookie
-  "Set-Cookie value that ends it."
-  [request]
-  (cookie-header request "" 0))
-
-;; --- Form and redirect helpers ----------------------------------------------------------
-
-(defn form-params
-  "Parses an application/x-www-form-urlencoded body into a map of decoded params. A body
-   with no `=` in it decodes to a string rather than a map (an empty one to \"\"), so
-   anything that isn't a map becomes {} and every caller simply misses its key.
-
-   Repeated keys decode to a vector of values, deliberately left that way: `check-password!`
-   and `safe-next` both require a string and fall back when handed one, which is the right
-   answer for a form with a single field."
-  [body]
-  (let [params (codec/form-decode (or body ""))]
-    (if (map? params) params {})))
-
-(defn safe-next
-  "Constrains a ?next= destination to a path on this server. An absolute URL, a
-   protocol-relative //evil.example one, or anything with whitespace or a backslash in it
-   falls back to / — a login form is exactly the place an open redirect gets used.
-
-   The whitespace half of that does double duty now that both sources of this value arrive
-   already decoded (form-params for the field, query-param for the URL): a CR or LF can
-   reach here as a real control character, and this value goes out in a Location header."
-  [path]
-  (if (and (string? path)
-        (str/starts-with? path "/")
-        (not (str/starts-with? path "//"))
-        (not (re-find #"[\s\\]" path)))
-    path
-    "/"))
-
-(defn login-url
-  "Where to send an unauthenticated request, remembering where it was headed. The
-   destination is percent-encoded as a single query value; server's query-param decodes it
-   symmetrically on the way back in."
-  [request]
-  (let [{:keys [uri query-string]} request
-        target                     (str uri (when (not-empty query-string) (str "?" query-string)))]
-    (str "/login?next=" (codec/url-encode target))))
+(defn allowed?
+  "Whether a gate state lets the page through."
+  [state]
+  (contains? #{:open :lan :access} state))

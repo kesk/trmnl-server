@@ -72,14 +72,14 @@
     (println "NOTE: no devices.edn on" host (str remote-dir " — no display is configured, so"))
     (println "      each one that polls will show its setup screen until it's configured from / .")))
 
-;; Same shape as the devices.edn note above, and for the same reason: the admin password
-;; lives only on the Pi (deploy never ships it), so the only thing this end can usefully
-;; do is notice when the target hasn't got one.
+;; Same shape as the devices.edn note above, and for the same reason: the Cloudflare Access
+;; settings live only on the Pi (deploy never ships them), so the only thing this end can
+;; usefully do is notice when the target hasn't got them.
 (when-not (zero? (:exit (shell {:continue true}
-                          "ssh" host (str "test -f " remote-dir "/admin.env"))))
-  (println "NOTE: no admin.env on" host (str remote-dir " — / and every /devices/ page will"))
+                          "ssh" host (str "test -f " remote-dir "/access.env"))))
+  (println "NOTE: no access.env on" host (str remote-dir " — / and every /devices/ page will"))
   (println "      be open to anyone who can reach the server, including the forms that")
-  (println "      register and edit displays. Fix with: bb set-password.clj"))
+  (println "      configure and edit displays. See deploy/access.env.example."))
 
 (println "Copy service file")
 (shell "scp" (:unit-src target) (str host ":~/" (:unit target) ".service"))

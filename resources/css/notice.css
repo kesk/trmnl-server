@@ -1,0 +1,6 @@
+/* The page a request refused by the admin gate gets — a few lines on an otherwise empty
+   page, so it gets its own narrow column rather than the .wrap used by the dashboards. */
+.notice{max-width:420px;margin:14vh auto 0}
+.notice h1{margin:0 0 3px}
+.notice .tag{color:var(--muted);margin:0 0 16px}
+.notice .msg{margin:0;line-height:1.5}

@@ -37,10 +37,8 @@ h1{font-size:20px;font-weight:500;margin:0 0 18px}
   .top{flex-direction:column;align-items:stretch;gap:10px}
   .top .pill{align-self:flex-start}
 }
-/* Logging out is a POST (a GET link would let a prefetch sign you out), so the control
-   is a button dressed as the .top-link next to it. */
-.linkform{margin:0;display:inline}
-.linkbtn{font:inherit;font-size:13px;color:var(--muted);background:none;border:0;padding:0;cursor:pointer}
+/* The sign-out link in a page's corner, dressed as the .top-link next to it. */
+.linkbtn{font:inherit;text-decoration:none;font-size:13px;color:var(--muted);background:none;border:0;padding:0;cursor:pointer}
 .linkbtn:hover{color:var(--fg)}
 .group{margin-bottom:20px}
 .sec{font-size:11px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin:0 0 8px}

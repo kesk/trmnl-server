@@ -44,11 +44,11 @@ clojure -M -m trmnl-server.main --lat 59.3293 --lon 18.0686
 # forms under trmnl-server.server below). That writes the file and takes effect without a
 # restart. Hand-editing still works and still needs one. $ID_SALT_FILE (default id-salt)
 # holds the key those ids are derived from. $FORECAST_HOURS (default 23) is the server-wide
-# fallback for entries that don't set :hours. $ADMIN_PASSWORD_HASH is the login for the human
-# pages (/ and /devices/<id>[/archive]); unset — the usual case when running from source — leaves
-# them open and says so at startup. $ADMIN_TRUST_LAN=true exempts the home network from
-# that login (off by default), and $ADMIN_REQUIRE_TLS_LOGIN (on by default) refuses to
-# accept a password over an unencrypted connection.
+# fallback for entries that don't set :hours. $CF_ACCESS_TEAM_DOMAIN and $CF_ACCESS_AUD say
+# which Cloudflare Access tokens let a request see the human pages (/ and
+# /devices/<id>[/archive]); unset — the usual case when running from source — leaves them
+# open and says so at startup. $ADMIN_TRUST_LAN=true exempts the home network (off by
+# default).
 clojure -M -m trmnl-server.main --serve
 # equivalently:
 clojure -M:serve
@@ -64,8 +64,8 @@ java -jar target/trmnl-server.jar --serve
 # Build the uberjar, ship it to the Raspberry Pi running the live server
 # (host "navet", systemd unit trmnl-server.service, see deploy/trmnl-server.service),
 # and restart it — a babashka script, not a JVM Clojure one (see deploy.clj).
-# Never ships a secret: the device registry (devices.edn, below) and the admin password
-# (admin.env, see deploy/admin.env.example) both live only on the Pi. Deploy just warns
+# Never ships the device registry (devices.edn, below) or the Cloudflare Access settings
+# (access.env, see deploy/access.env.example): both live only on the Pi. Deploy just warns
 # when the target has neither.
 bb deploy.clj
 
@@ -77,19 +77,6 @@ bb deploy.clj
 # authoritative one, so this refuses outright when the target already has a registry.
 # It's for seeding a target that hasn't got one; --force overrides it.
 bb deploy.clj --devices
-
-# Set the admin password for the human-facing pages. Prompts with echo off, hashes the
-# password through the server's own code (salted PBKDF2), writes ~/trmnl-server/admin.env
-# on the Pi with umask 077 and restarts the service. The plaintext never reaches the Pi,
-# a command line, or the terminal — only the hash does. --print just prints the ADMIN_PASSWORD_HASH= line and changes nothing. Setting a
-# password logs out every existing session (fresh salt → new session signing key).
-bb set-password.clj
-bb set-password.clj --print
-
-# What that script shells out to: reads one password from *stdin* (never argv, which `ps`
-# would expose) and prints the admin.env line. The hashing lives in server.auth so the
-# code that writes hashes and the code that checks them can't drift.
-printf 'my password' | clojure -M -m trmnl-server.main --hash-password
 
 # Reformat source per .cljfmt.edn (dev.weavejester/cljfmt) — run on any
 # Clojure files touched before committing
@@ -321,7 +308,8 @@ version, and 3.6x the entire screen composition).
   `GET /devices/<id>/archive` (a gallery of that device's rolling 24h image archive), with
   `GET /devices/<id>/archive/<file>`
   serving each archived PNG (or its `.edn` sidecar) off disk — all three behind the admin
-  password (`GET`/`POST /login`, `POST /logout`, see `server.auth`).
+  gate: signed in by Cloudflare Access, with the token it attaches checked here (see
+  `server.auth`). There is no `/login` and no `/logout` of our own any more.
 
   **Displays are configured from the web**, which is the one place this server writes
   anything a human typed: `GET`/`POST /devices/<id>/configure` fills in the `:name` and
@@ -343,14 +331,15 @@ version, and 3.6x the entire screen composition).
   been paired could never learn the new one. It presented the old token forever and was
   refused forever. Nothing reachable from a browser mints a token now.
 
-  The password is still what makes any of this legitimate, and the ordering matters: the
+  The gate is still what makes any of this legitimate, and the ordering matters: the
   registry was deliberately read-only for as long as these pages were open to anyone who
   could reach the server (see `server.devices`), because a write endpoint behind no
   authentication is not a thing to build. The two POSTs carry a **same-origin check**
-  (`same-origin?`) on top of the session, because the session isn't always the thing
-  standing in the way: under `$ADMIN_TRUST_LAN` a LAN request needs no cookie at all, so
-  without it a page open in a browser on the home network could configure a display. A
-  missing `Origin` is allowed through — that's a non-browser client, which has no ambient
+  (`same-origin?`) on top of the gate, because the gate isn't always the thing standing
+  in the way: under `$ADMIN_TRUST_LAN` a LAN request needs no token at all, so without it a
+  page open in a browser on the home network could configure a display — and through the
+  tunnel, Access signs the browser in with a cookie, which is exactly the ambient
+  credential a cross-site form would borrow. A missing `Origin` is allowed through — that's a non-browser client, which has no ambient
   credentials to borrow. What is deliberately *not* offered is deleting a display, changing
   an `:id`, or rotating a token: each of those strands or moves something on disk
   (`archive/<id>/`, `logs/<id>/`, a display's stored credentials), so they remain a hand
@@ -366,14 +355,14 @@ version, and 3.6x the entire screen composition).
   picks between days of the same page rather than naming a different one. The segment is
   the registry's `:id` — never its `:name`, so a rename doesn't break every link (see the
   id/name split above), and never the MAC, because `/api/setup` issues a token on
-  presentation of a registered MAC alone, so it stays out of reach even past the login. It's
+  presentation of a registered MAC alone, so it stays out of reach even past the gate. It's
   safe to interpolate for the same reason it's safe as a directory name: `devices`
   validates it to `[a-z0-9-]+` at load.
 
   There are **no `/status` or `/archive` compatibility routes**, and `?device=` is gone
   from the codebase entirely — this server has one user, who said so. They existed briefly
   as 303s; deleting them took the human side down to two routes (`/` and `/devices/*`) and
-  left `query-param` with only `?day=` and `?next=` to read. Don't reintroduce them for
+  left `query-param` with only `?day=` to read. Don't reintroduce them for
   tidiness: `/` is the entry point.
 
   The one 303 that *is* there is **`/devices` → `/`**, and it's a different thing from
@@ -383,8 +372,8 @@ version, and 3.6x the entire screen composition).
   so that page keeps one canonical URL and `crumbs` has a single `/` to point at — a page
   reachable at two URLs would have a breadcrumb linking to itself under another name. It
   sits **outside** the admin gate, alone among the human paths: the response is a constant,
-  so it discloses nothing a login would protect, and gating it would only mean logging in
-  to be told where to go.
+  so it discloses nothing the gate would protect. (Cloudflare Access still stands in front
+  of it on the tunnel, since the Access application covers the whole hostname.)
   **No page has a device picker any more** either — `/` is the index and the only switcher,
   and a second one on every page was just a different way to do the same thing.
 
@@ -403,17 +392,18 @@ version, and 3.6x the entire screen composition).
   `handler`) — chosen over a Ring+Jetty stack for a single, self-contained
   dependency given how few routes there are.
 
-  **A routing library has been declined twice**, most recently after the login routes
-  landed, so don't re-derive it: the second look asked whether `reitit` would simplify the
-  session handling, and the answer is that it's a *router* — every subtle line in
-  `server.auth` (the HMAC token, the conditional `Secure`, the throttle, `safe-next`)
-  would be identical under it. What it would buy is route-data middleware, so the gate
-  couldn't be forgotten on a new route; what it costs is `reitit-core` + `meta-merge` +
-  all of `ring-core` (commons-io, commons-fileupload2, crypto-random/equality) for 13
-  routes whose gated group is visible in one `cond`. `ring-core`'s session middleware was
-  weighed too and is a worse fit than what's here: its cookie store generates a *random*
-  key per boot unless given one, so every deploy would log you out. What did earn its
-  place is **`ring/ring-codec`** — see `server.auth` below.
+  **A routing library has been declined twice**, most recently after the (since replaced)
+  password login landed, so don't re-derive it: the second look asked whether `reitit`
+  would simplify the session handling, and the answer is that it's a *router* — the subtle
+  lines in `server.auth` would be identical under it. What it would buy is route-data
+  middleware, so the gate couldn't be forgotten on a new route; what it costs is
+  `reitit-core` + `meta-merge` + all of `ring-core` (commons-io, commons-fileupload2,
+  crypto-random/equality) for a dozen routes whose gated group is visible in one `cond`.
+  What did earn its place is **`ring/ring-codec`**, for `query-param` and the forms'
+  `form-params`: percent-decoding that the hand-rolled version had got wrong. Two
+  behaviours of `form-decode` the callers rely on: a string with no `=` decodes to a
+  *string*, not a map (hence the `map?` guards), and a repeated key decodes to a *vector*,
+  which `form-field` and `query-param` reduce to the first string.
 
   **Device identity and auth.** Every device route resolves the firmware's `ID` header
   (the MAC) through `server.devices`. A *configured* display's `Access-Token` is checked
@@ -494,25 +484,41 @@ version, and 3.6x the entire screen composition).
   image URL through the tunnel and an `http://192.168.86.232:8080/…` one over the LAN.
 
   The human pages (`/`, everything under `/devices/`, and the archived files there) sit
-  behind **one admin password and a signed session cookie** — `server.auth`, wired in at
-  `handler` via `gated`. Which is what being internet-reachable bought: they were
-  deliberately open before, on the grounds that they exposed only read-only telemetry, and
-  a login was still cheaper than Cloudflare Access and didn't need the device routes carved
-  out of a hostname policy. **That "read-only" premise is now gone** — the registry forms
-  write `devices.edn` — which is why the gate had to come first and the forms second, and
-  why the no-password fallback (no `$ADMIN_PASSWORD_HASH` → no gate, a startup warning, an
-  "auth disabled" pill) means more than it used to: it now leaves the forms open as well,
-  so someone reaching the server could point the hallway display at another town. It stays
-  a legitimate state — running from source has no password and the forms have to work
-  there, and a LAN-only deployment with no tunnel was the original setup — but "auth
-  disabled" on a machine anyone else can reach is now worth acting on rather than noting.
+  behind **Cloudflare Access**, and the server checks the signed token Access attaches
+  rather than trusting that Access is there — `server.auth`, wired in at `handler` via
+  `gated`. They were deliberately open once, on the grounds that they exposed only
+  read-only telemetry; then behind a password of the server's own (PBKDF2 hash in an env
+  file, signed session cookie, a throttle, a login form) — chosen at the time because it
+  was cheaper than Access and didn't need the device routes carved out of a hostname
+  policy. That changed on 2026-12-05, once Access was already in front of SSH on the same
+  account: one sign-in for both, an identity provider's MFA instead of a password typed on
+  a phone, and ~400 lines of password handling gone. The price is that the server no
+  longer stands on its own — without Access in front, nothing but `$ADMIN_TRUST_LAN`
+  stands between the internet and the pages, which is why the token check fails *closed*
+  (see `server.auth`). **The "read-only" premise is gone too** — the registry forms write
+  `devices.edn` — so the no-configuration fallback (no `$CF_ACCESS_*` → no gate, a
+  startup warning, an "auth disabled" pill) leaves the forms open as well, and someone
+  reaching the server could point the hallway display at another town. It stays a
+  legitimate state — running from source has no Access in front and the forms have to
+  work there — but "auth disabled" on a machine anyone else can reach is worth acting on
+  rather than noting.
+
+  **Cloudflare side, as set up**: one Access application covering the whole
+  `trmnl.kluft.io` hostname (Allow, by e-mail), and a second, more specific one with a
+  **Bypass** policy on `/api`, `/images` and `/health`. That way round on purpose —
+  protect-everything-then-exempt means a new page route is covered the moment it exists,
+  where listing the protected paths would leave each new one open until somebody
+  remembered Cloudflare. Never a wildcard `*.kluft.io` application without that bypass,
+  and never Access on the device paths: the display behind the tunnel would be handed a
+  sign-in page where it expects JSON, and paint `WIFI_INTERNAL_ERROR`.
+
   The device API is what makes this a two-scheme server rather than a one-scheme one:
   `/api/*`, `/images/*` and `/health` **must stay outside the gate**, because a display
-  cannot do an interactive login — they authenticate by registered MAC + `Access-Token`
-  instead. What the pages deliberately **never** show is a device's **MAC** — not even for
+  cannot sign in — they authenticate by registered MAC + `Access-Token` (the firmware's
+  header, unrelated to Cloudflare Access despite the name) instead. What the pages deliberately **never** show is a device's **MAC** — not even for
   a display waiting to be configured, which is listed by its derived `:id` instead. That
   matters because `/api/setup` hands out a token on presentation of a MAC alone, so it stays
-  out of reach even for someone who gets past the login. The old onboarding flow did print
+  out of reach even for someone who gets past the gate. The old onboarding flow did print
   unregistered MACs, on the grounds that one without a registry entry was worth nothing;
   provisioning removed the need and the exception with it.
 
@@ -626,96 +632,76 @@ version, and 3.6x the entire screen composition).
   a filesystem that won't do symlinks costs a `WARN` and nothing else, since no part of
   serving a screen depends on these.
 
-- **`trmnl-server.server.auth`** — the admin password gate on the human pages. One
-  password, no users, **stored salted and hashed**: `$ADMIN_PASSWORD_HASH` holds a
-  self-describing `pbkdf2-sha256$<iterations>$<salt>$<hash>` string, read once at startup.
-  An env var rather than a file because the systemd unit is checked into this repo and
-  overwritten on every deploy, so the secret has to live where `deploy.clj` never treads
-  (`deploy/admin.env.example` → `~/trmnl-server/admin.env`, pulled in by the unit's
-  optional `EnvironmentFile=-`); `EnvironmentFile` rather than `Environment=` in the unit
-  because **`systemctl show` prints `Environment=` values to any local user** — verified
-  on the Pi — while it shows only the *path* of an environment file.
+- **`trmnl-server.server.auth`** — the admin gate on the human pages. **The sign-in is
+  Cloudflare Access's, not ours**: Access logs the visitor in and forwards each request it
+  lets through with an RS256-signed JWT in `Cf-Access-Jwt-Assertion`. What this namespace
+  does is **verify that token**, and that is the load-bearing part. Without it the server
+  would be trusting a dashboard setting somewhere else — an Access application deleted, a
+  path rule that misses a new route, a second hostname added to the tunnel — and every one
+  of those would silently open the pages and the forms. With it, each fails *closed*: a
+  tunneled request with no valid token gets a 403 (`pages/access-denied`). There is no
+  redirect to a sign-in page of ours, because a request arriving without a token is one
+  Access didn't stand in front of, and a fallback login is exactly what this replaced.
 
-  **Set it with `bb set-password.clj`**, never by hand. The password is read with terminal
-  echo off, piped on **stdin** into `main --hash-password` (an argv is visible in `ps`),
-  and only the hash travels to the Pi — the plaintext never reaches it at all. `auth`
-  owning `hash-password` is what keeps the writer and the checker on the same algorithm.
+  A token is valid when: its header says `RS256` (pinned *before* anything else is
+  believed — a JWT names its own algorithm, and `none` or an HMAC keyed on the public key
+  are the classic forgeries); its `kid` names one of the team's current keys; the
+  signature verifies; `iss` is `https://<team domain>`; `aud` contains this application's
+  Audience tag (the signature alone only proves Cloudflare issued it to *some*
+  application — the SSH one on the same account, say); and `exp`/`nbf` hold with 60s of
+  clock skew. Anything malformed is just a token that doesn't pass, never an exception.
+  The header only, never the `CF_Authorization` cookie: the header is what Access adds to
+  a request it let through; the cookie is the browser's to send anywhere. No JWT library —
+  `data.json` plus `java.security` cover it in a few dozen lines.
 
-  **The iteration count is 100k, deliberately under OWASP's 600k**, because the verifier
-  is a Raspberry Pi 3 from 2016: measured there, 600k costs **5.4s** per login (and per
-  unauthenticated request the throttle lets through), 100k costs ~1.1s. What carries the
-  security is the script's 12-character floor, not the iteration count — a random password
-  that long is uncrackable offline at any count, and a weak one wouldn't be saved by 600k.
-  The count lives *in* the hash, so faster hardware can raise it without invalidating
-  what's set.
+  **Keys** come from `https://<team>/cdn-cgi/access/certs` (a JWKS), cached as
+  `{kid PublicKey}` and **replaced whole** on each fetch, so a key Cloudflare retires stops
+  working at the next refresh rather than at the next restart. A fetch happens in the
+  background at startup, when a token names an unknown `kid` (that's how a rotation gets
+  picked up), and when the set is a day old — all floored at one per minute, since a `kid`
+  is just a field anyone can put in a token. A failed fetch keeps the old keys: Cloudflare
+  being unreachable is no reason to refuse tokens it signed an hour ago.
 
-  **The login is only required from the internet** (`$ADMIN_TRUST_LAN=true`, set in the
-  unit; off by default). The decision is made on the request's **TCP peer address**, never
-  on a header — a spoofed source address can't complete a handshake, whereas
-  `X-Forwarded-Proto` and `Host` are Cloudflare's to set, and an auth bypass resting on a
-  third party's header hygiene is not a thing to build.
+  **Configuration** is two env vars in `~/trmnl-server/access.env` on the Pi (see
+  `deploy/access.env.example`), pulled in by the unit's optional `EnvironmentFile=-`:
+  `$CF_ACCESS_TEAM_DOMAIN` (must match `*.cloudflareaccess.com` — that's what stops a typo
+  pointing the key fetch, and so the whole trust decision, at someone else's server) and
+  `$CF_ACCESS_AUD`. Neither is a secret — the domain is in every sign-in redirect and the
+  tag inside every token — but they're this deployment's, and the unit is checked in and
+  overwritten on every deploy. Three states, as with the password before it: **nothing
+  set → no gate**, a startup `WARN` and an "auth disabled" pill (running from source);
+  **set but unreadable → enabled and broken**: shut except to an exempt LAN, the service
+  up so the displays keep updating, an `ERROR` saying why and a 503 page saying so;
+  **both set → enforced**. A leftover `$ADMIN_PASSWORD_HASH` gets a warning to remove
+  `admin.env`.
+
+  **The home network is exempt** (`$ADMIN_TRUST_LAN=true`, set in the unit; off by
+  default), because on the LAN there is no Cloudflare in the path to sign anybody in. The
+  decision is made on the request's **TCP peer address**, never on a header — a spoofed
+  source address can't complete a handshake, whereas `X-Forwarded-Proto` and `Host` are
+  Cloudflare's to set, and an auth bypass resting on a third party's header hygiene is not
+  a thing to build. It is checked *ahead* of the configuration, so from home the pages
+  stay reachable while `access.env` is broken.
 
   **Loopback is deliberately untrusted, and that inversion is the whole subtlety.**
   cloudflared runs on the Pi and proxies to localhost, so every request from the public
   internet arrives with a peer address of `::1` — measured, by watching `ss` while curling
-  the tunnel, not assumed. The reflexive "trust localhost" rule would therefore trust the
-  internet and challenge the laptop in the next room. `lan-peer?` matches RFC1918 v4 plus
-  IPv6 ULA/link-local and nothing else; anything unrecognised falls through to "ask for a
-  password". The pill on `/status` says which way you got in, so an unexpected exemption is
-  visible rather than silent.
+  the tunnel, not assumed (and again on 2026-12-02 in `sshd`'s log, for the SSH tunnel).
+  The reflexive "trust localhost" rule would therefore trust the internet and challenge
+  the laptop in the next room. `lan-peer?` matches RFC1918 v4 plus IPv6 ULA/link-local and
+  nothing else; anything unrecognised falls through to "needs a token".
 
-  **A password is never accepted over cleartext** (`$ADMIN_REQUIRE_TLS_LOGIN`, on by
-  default). A POST that isn't TLS and isn't from loopback is refused with 403 *before the
-  password is examined* — it doesn't even reach the throttle — and the GET renders the
-  reason with **no password field at all**, rather than inviting somebody to type it and
-  refusing afterwards. Loopback is exempt so `clojure -M:serve` still works in development;
-  a tunnel request is already secure by the header test and never reaches that exemption.
-  Trusting `X-Forwarded-Proto` *here* is safe in a way it isn't for authorisation: it only
-  decides whether we'll accept a password the caller is already sending, so forging it
-  gains nothing. Together with the LAN exemption this is the real prize — the password is
-  only ever typed on the tunnel, so it can't cross the WiFi in the clear even by mistake.
-  A LAN-only deployment with no tunnel would set `ADMIN_REQUIRE_TLS_LOGIN=false`.
+  `auth/state` returns how a request got past the gate (`:open`, `:lan`, `:access`) or why
+  it didn't (`:denied`, `:misconfigured`), computed once per request by `gated` and handed
+  to the page, whose corner shows it: the "auth disabled" pill, a "LAN · no sign-in
+  required" pill, or a **Sign out** link to `/cdn-cgi/access/logout` — Cloudflare's own
+  endpoint on the tunnel hostname, which never reaches this server.
 
-  Three configuration states, not two. **Nothing set → no gate**, with a startup `WARN` and
-  an "auth disabled" pill on `/status`: running from source is a legitimate state, the same
-  way a missing `devices.edn` is, but a deploy whose env file went missing shouldn't look
-  identical to one that never had a password. **Set but unparseable → enabled and broken**:
-  the pages stay shut (failing open would silently unprotect what someone meant to
-  protect), the service stays up (failing hard would take the *displays* down over a typo
-  in an admin password), an `ERROR` goes to the log, and the login page says so — which it
-  has to, because `/status` is behind the very gate that's broken. A stale `$ADMIN_PASSWORD`
-  from before hashing gets its own warning pointing at the script.
-
-  A session is a **signed cookie, not a session table**: `<expiry>.<hmac>`, HMAC-SHA256
-  over the expiry with a key derived from the stored hash string. That choice buys two
-  things — logins survive a restart (this service is redeployed constantly, and being
-  logged out by every `bb deploy.clj` is how you end up with a four-character password),
-  and re-setting the password draws a fresh salt, which invalidates every outstanding
-  session with nothing to revoke. Keying on the hash rather than the password is the
-  incidental win of hashing at rest: the cookie can't be a password oracle even in
-  principle. Both properties are verified end to end — a cookie survives a restart, and
-  stops working when the password is re-set to *the same value*.
-  30-day expiry, `HttpOnly`, `SameSite=Lax`, and `Secure` **only when the request came in
-  over TLS** (`X-Forwarded-Proto`), since the same server is reached over plain http on
-  the LAN and an unconditional `Secure` would make the cookie unusable there. Logging out
-  is a `POST`, so a link prefetch can't do it. Wrong passwords are counted and throttled
-  (5, then one attempt a minute); the counter is **global rather than per-IP** because the
-  form is behind a tunnel that rewrites the source address — the trade-off, someone
-  hammering the form locking you out of a read-only page for a minute, is the cheaper
-  side. `?next=` is constrained to a local path (`safe-next`): a login form is exactly
-  where an open redirect gets used.
-
-  Percent-decoding — `form-params` here and `query-param` in `server` — is
-  **`ring.util.codec`**, not hand-rolled. That's the one dependency the login work earned
-  (8 KB, *zero* transitive deps, unlike the `ring-core` tree behind `reitit`): `?day=`
-  had never needed decoding because it's matched against a whitelist
-  immediately after, so a missing decode couldn't show — `?next=` is the first parameter
-  whose *value* has to survive intact, and the hand-rolled version promptly dropped it on
-  the floor. Two behaviours of `form-decode` the callers rely on: a string with no `=`
-  decodes to a *string*, not a map (hence the `map?` guards), and a repeated key decodes
-  to a *vector*, which `check-password!` and `safe-next` reject by requiring a string.
-  Decoding also means `safe-next`'s whitespace check now blocks a real CR/LF, not an
-  escaped one — that value goes out in a `Location` header.
+  What went away with the password, so it isn't rebuilt by reflex: `bb set-password.clj`,
+  `main --hash-password`, PBKDF2 (and the Pi-3-speed argument for 100k iterations), the
+  HMAC-signed session cookie, the failed-login throttle, `$ADMIN_REQUIRE_TLS_LOGIN` (Access
+  only ever takes a credential over https), `/login`, `/logout`, `?next=` and `safe-next`.
+  All of it is in git history before 2026-12-05.
 
 - **`trmnl-server.server.render`** — the served screens and their caches, one entry per
   registered display keyed by `:id`, each with its own regeneration lock so a slow
@@ -783,7 +769,7 @@ version, and 3.6x the entire screen composition).
   **`hiccup`** (`hiccup2.core`, which auto-escapes string content, so
   there's no hand-rolled `escape-html`) via a shared `page` layout helper. Each page fn
   returns an HTML *string*, not a Ring response — HTTP is `server`'s business, so
-  `(pages/status (devices/by-id "hallway") nil :session)` can be called straight from
+  `(pages/status (devices/by-id "hallway") nil :access)` can be called straight from
   the REPL. The two per-display pages take the **resolved registry entry**, not an id:
   the router already had to resolve the path segment to decide between a page and a 404,
   so re-doing it here would mean a second answer to the same question — and it's that
@@ -810,8 +796,9 @@ version, and 3.6x the entire screen composition).
   the device pages carry no copy of it, and `/` is the page you're on when you plug
   something in. Each row shows the `:id` the display is printing on its own screen — read
   six characters off the panel, click the matching row — and never its MAC.
-  `/login` is the password form `server.auth` gates the rest with, plus the "Log out"
-  control and the "auth disabled" pill they carry in return. `configure-device` and
+  `access-denied` is what a request the gate refused gets — no form, since signing in is
+  Cloudflare's job — and `session-chrome` the corner every gated page carries: a sign-out
+  link, the LAN pill, or the "auth disabled" pill. `configure-device` and
   `edit-device` are the two registry forms — the only pages here that ask for something
   rather than report it. Both ask for the same two things (what to call this display, where
   it is); `configure-device` is the one a provisional display gets, and it issues nothing. They share a `field` helper and take `values`/`errors`, so a
@@ -822,10 +809,10 @@ version, and 3.6x the entire screen composition).
   static text and its MAC not at all — a MAC is the one credential `/api/setup` accepts on
   its own, so the rule that keeps it off these pages holds even on the page that edits the
   entry it belongs to. Their
-  CSS lives in `resources/css/{base,archive,home,login,form}.css` (slurped at load through
+  CSS lives in `resources/css/{base,archive,home,notice,form}.css` (slurped at load through
   `io/resource`, so it resolves from the uberjar too) rather than inline string
   blobs — `base.css` is the shared shell, with `archive.css`, `home.css`,
-  `login.css` and `form.css` layered on top for the pages that need more than it. `/`
+  `notice.css` and `form.css` layered on top for the pages that need more than it. `/`
   also carries the **deployed commit** in a footer (`version-footer`, reading
   `deployed-version` — read once at load from a bundled `version.edn` that
   `build.clj`'s uber task bakes in: `git rev-parse --short HEAD`, plus a `-dirty`

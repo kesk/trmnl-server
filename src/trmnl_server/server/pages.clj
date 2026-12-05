@@ -1,12 +1,12 @@
 (ns trmnl-server.server.pages
   "The human-facing HTML pages — / (the index of displays), /devices/<id> (one display's
    health dashboard), /devices/<id>/archive (its screen gallery), the two registry forms
-   (/devices/new and /devices/<id>/edit) and /login (the admin password form that gates
-   all of the above) — built with hiccup2.core, which auto-escapes string content so
+   (/devices/<id>/configure and /devices/<id>/edit) and the page a request refused by the
+   admin gate gets — built with hiccup2.core, which auto-escapes string content so
    there's no hand-rolled escaping here.
 
    The forms are the only pages that *ask* for something rather than report it, and they
-   are why the password matters: everything else here is read-only telemetry, but these
+   are why the gate matters: everything else here is read-only telemetry, but these
    two write devices.edn (through server.devices, which validates and persists — nothing
    here does either).
 
@@ -30,7 +30,7 @@
    Each page fn returns an HTML *string*, not a Ring response: HTTP is server's
    business, so these can be called straight from the REPL. Their CSS lives in
    resources/css/ rather than inline string blobs — base.css is the shared shell, with
-   archive.css, home.css, login.css and form.css layered on top for the pages that need
+   archive.css, home.css, notice.css and form.css layered on top for the pages that need
    more than it.
 
    These pages are in **English**, unlike the screen they show: the e-ink render is
@@ -70,7 +70,7 @@
 (def ^:private status-css (css "base.css"))
 (def ^:private archive-css (css "base.css" "archive.css"))
 (def ^:private home-css (css "base.css" "home.css"))
-(def ^:private login-css (css "base.css" "login.css"))
+(def ^:private notice-css (css "base.css" "notice.css"))
 (def ^:private form-css (css "base.css" "form.css"))
 
 (defn- page
@@ -301,32 +301,28 @@
                     "devices.edn by hand (see devices.example.edn) and restart.")])
       (version-footer))))
 
-(defn- logout-form
-  "The way out of a session. A POST, not a link: a GET /logout would let a link
-   prefetch sign you out."
-  []
-  [:form.linkform {:method "post" :action "/logout"}
-   [:button.linkbtn {:type "submit"} "Log out"]])
-
 (defn- session-chrome
-  "The auth corner of a page, given how the viewer got in (see server's auth-state).
+  "The auth corner of a page, given how the viewer got past the gate (see auth/state).
 
-   :session gets a way out. :open gets a standing warning, because no password is also the
-   state a production deploy lands in if its admin.env goes missing and the pages would
-   otherwise look exactly as they did before. :lan says so rather than offering a logout
-   button that would do nothing — there is no session to end, and clicking it would just
-   bounce you back to the page you were already allowed to see."
+   :access gets a way out — Cloudflare's own sign-out, which ends the Access session for
+   this hostname; there is no session of ours to end. :open gets a standing warning,
+   because no Access configuration is also the state a production deploy lands in if its
+   access.env goes missing, and the pages would otherwise look exactly as they did before.
+   :lan says so rather than offering a sign-out that would do nothing: there is no Access in
+   the path on the LAN, so nothing to sign out of."
   [auth-state]
   (case auth-state
     :open [:span.pill.pill-watch
-           {:title (str "No $ADMIN_PASSWORD_HASH is set, so these pages are open to anyone who can "
-                     "reach this server — including the forms that register a display and change "
-                     "where an existing one's forecast comes from.")}
+           {:title (str "No Cloudflare Access configuration ($CF_ACCESS_TEAM_DOMAIN, $CF_ACCESS_AUD), "
+                     "so these pages are open to anyone who can reach this server — including the "
+                     "forms that configure a display and change where its forecast comes from.")}
            "auth disabled"]
     :lan  [:span.pill.pill-unknown
-           {:title "$ADMIN_TRUST_LAN exempts the home network from the login. Reaching this page from the internet requires a password."}
-           "LAN · no login required"]
-    (logout-form)))
+           {:title "$ADMIN_TRUST_LAN exempts the home network. From the internet these pages require signing in through Cloudflare Access."}
+           "LAN · no sign-in required"]
+    ;; A plain link, because Cloudflare's endpoint is a GET; it's served by Access on the
+    ;; tunnel's hostname and never reaches this server.
+    [:a.linkbtn {:href "/cdn-cgi/access/logout"} "Sign out"]))
 
 ;; A configured display's page carries no list of the ones waiting to be configured. That
 ;; list is server-wide rather than about any one display, so it appeared identically on
@@ -773,40 +769,27 @@
           (version-footer)))
       (no-devices "trmnl-server" home-css))))
 
-;; --- /login -----------------------------------------------------------------------------
+;; --- Refused by the gate ------------------------------------------------------------
 
-(defn login
-  "The password form standing in front of the other pages. `next-path` is where a
-   successful login lands — already constrained to a local path by auth/safe-next, since
-   it arrives as a query parameter. `state` is nil on a first visit, :bad-password after
-   a wrong one, :locked while the failed-login cooldown is running, or :misconfigured when
-   admin.env holds something that isn't a usable hash — that last one is worth saying out
-   loud rather than reporting as a wrong password, because no password can work until it's
-   fixed and the device page (where you'd normally look) is behind this very form."
-  [next-path state]
-  (if (= state :insecure)
-    ;; No form at all: there is nothing safe to type here, and offering the field anyway
-    ;; would just invite somebody to send the password before reading the warning.
-    (page "trmnl-server · log in" login-css
-      [:div.login
-       [:h1 "trmnl-server"]
-       [:p.tag "This connection isn't encrypted."]
-       [:p.msg.pill.pill-low
-        "The password would cross the network in the clear, so this server won't accept "
-        "one here. Open the same page over https and log in there."]])
-    (page "trmnl-server · log in" login-css
-      [:div.login
-       [:h1 "trmnl-server"]
-       [:p.tag "Admin password required."]
-       [:form {:method "post" :action "/login"}
-        [:input {:type "hidden" :name "next" :value next-path}]
-        [:input {:type         "password"         :name       "password"       :placeholder "Password"
-                 :autocomplete "current-password" :aria-label "Admin password" :autofocus   true}]
-        [:button {:type "submit"} "Log in"]
-        (case state
-          :bad-password   [:p.msg.pill.pill-low "Wrong password."]
-          :locked         [:p.msg.pill.pill-low "Too many attempts. Wait a minute, then try again."]
-          :misconfigured  [:p.msg.pill.pill-low
-                           "$ADMIN_PASSWORD_HASH is unreadable — no login can succeed until "
-                           "admin.env is fixed. Run bb set-password.clj."]
-          nil)]])))
+(defn access-denied
+  "What a request the admin gate refused gets instead of the page it asked for. `state` is
+   :denied (no valid Cloudflare Access token) or :misconfigured (Access is configured but
+   unusable — see auth/load!). There's no form: signing in is Cloudflare's job and happens
+   before a request reaches this server, so a request that arrives without a token is one
+   Access didn't stand in front of, and the useful thing to say is that."
+  [state]
+  (page "trmnl-server · sign-in required" notice-css
+    [:div.notice
+     [:h1 "trmnl-server"]
+     (if (= state :misconfigured)
+       (list
+         [:p.tag "Sign-in is misconfigured."]
+         [:p.msg.pill.pill-low
+          "Cloudflare Access is configured on this server but its settings are unreadable, "
+          "so nobody can sign in until access.env is fixed. The server log says what is wrong."])
+       (list
+         [:p.tag "Sign-in required."]
+         [:p.msg
+          "These pages are only served to requests that have signed in through Cloudflare "
+          "Access, and this one didn't arrive with a valid sign-in. If you came through the "
+          "public address, the Access application doesn't cover this path."]))]))
