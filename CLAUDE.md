@@ -540,7 +540,9 @@ version, and 3.6x the entire screen composition).
   - **provisional** — has an `:id` and a `:token` and is polling, but nobody has said what
     it is or where. Held in the in-memory `provisional` atom, capped at 5 with a 30-minute
     TTL on the last sighting.
-  - **configured** — an entry in `devices.edn`: MAC → `{:id :name :lat :lon :token :hours?}`.
+  - **configured** — an entry in `devices.edn`: MAC → `{:id :name :lat :lon :token :hours?
+    :full-refresh?}` (the last two optional; `:full-refresh` is a hand edit, see
+    DEVICE-ISSUES.md #6).
 
   Read at startup from `devices.edn` (`$DEVICES_FILE`) into an atom. A *missing* file is an
   ordinary state now rather than a warning — a server that has never been configured still

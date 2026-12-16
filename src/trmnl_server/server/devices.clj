@@ -225,7 +225,7 @@
    Every field is required, including the ones a provisional display hasn't got: an entry
    only reaches this — or the file — once somebody has configured it. `mac` is already
    normalised."
-  [mac {:keys [id name lat lon token hours] :as device}]
+  [mac {:keys [id name lat lon token hours full-refresh] :as device}]
   (cond-> []
     (not mac)
     (conj "the MAC address is blank")
@@ -262,7 +262,10 @@
     (conj ":token is required — it's what the device sends back as Access-Token")
 
     (and (some? hours) (not (pos-int? hours)))
-    (conj ":hours must be a positive integer when present")))
+    (conj ":hours must be a positive integer when present")
+
+    (and (some? full-refresh) (not (boolean? full-refresh)))
+    (conj ":full-refresh must be true or false when present")))
 
 (defn- validate-entry!
   "Throws unless one devices.edn entry is complete and usable. Loud on purpose: a
@@ -449,7 +452,7 @@
   "The fields written out, in the order they appear in the file. Also what keeps :mac from
    being written *inside* an entry: parse tucks it in there for the convenience of callers
    downstream, but on disk it is the key, and writing it twice would let the two disagree."
-  [:id :name :lat :lon :token :hours])
+  [:id :name :lat :lon :token :hours :full-refresh])
 
 (defn- entry-str
   "One `\"MAC\" {…}` pair, laid out the way devices.example.edn is — fixed key order, one
@@ -527,7 +530,8 @@
    and :hours. Deliberately not :id (it is the directory name and every URL — see the
    namespace docstring), not the MAC (it is the identity the firmware presents, so changing
    it means a different display), and not :token (nothing would tell the display its new
-   one). Those three are still a hand edit and a restart.
+   one). Those three are still a hand edit and a restart. So is :full-refresh, which isn't
+   on the form but is carried across an edit untouched.
 
    Same contract as configure!. The caller is responsible for dropping the display's cached
    screen afterwards — moving it to a new town leaves a render of the old one behind."

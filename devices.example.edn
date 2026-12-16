@@ -38,6 +38,10 @@
 ;;           `head -c 24 /dev/urandom | base64`
 ;;   :hours  optional. How many hourly points to render; falls back to
 ;;           $FORECAST_HOURS, then to core/default-forecast-hours (23).
+;;   :full-refresh  optional, true or false. True makes the display do a full (flashing)
+;;           refresh on every update instead of every eighth. For a panel whose partial
+;;           refreshes come out faded (see DEVICE-ISSUES.md #6); it costs battery, so leave
+;;           it out otherwise. Not on the web form, but editing there keeps it.
 
 {"AA:BB:CC:DD:EE:FF" {:id    "hallway"
                       :name  "Hallway"

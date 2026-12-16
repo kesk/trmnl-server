@@ -236,7 +236,11 @@
 
 (defn- display-response
   "The main device poll. A configured display gets its forecast; anything else is
-   provisioned and told to wait — see provisional-display-response."
+   provisioned and told to wait — see provisional-display-response.
+
+   `maximum_compatibility` is the firmware's switch for a full refresh on every update,
+   instead of seven partial ones for each full. It's on for a display whose entry says
+   :full-refresh, because its panel can't draw partials — see DEVICE-ISSUES.md #6."
   [request fallback-base]
   (with-device request
     (fn [device]
@@ -245,13 +249,14 @@
           (telemetry/record-poll! (:id device) status))
         (let [filename (render/serve-filename
                          (render/current-image device {:battery-voltage (:battery-voltage status)}))]
-          (json-response {:filename          filename
-                          :image_url         (image-url (base-url request fallback-base) (:id device) filename)
-                          :image_url_timeout 0
-                          :refresh_rate      refresh-rate-seconds
-                          :reset_firmware    false
-                          :update_firmware   false
-                          :firmware_url      nil}))))
+          (json-response {:filename              filename
+                          :image_url             (image-url (base-url request fallback-base) (:id device) filename)
+                          :image_url_timeout     0
+                          :refresh_rate          refresh-rate-seconds
+                          :maximum_compatibility (true? (:full-refresh device))
+                          :reset_firmware        false
+                          :update_firmware       false
+                          :firmware_url          nil}))))
     #(provisional-display-response request)))
 
 (defn- setup-response

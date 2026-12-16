@@ -232,3 +232,29 @@ and never used, so a self-hosted display will always name trmnl.com. The id is r
 URL isn't, and can't be from the server side. Rendering our own screen instead of using the
 firmware's 202 path is the way out if that ever matters enough.
 
+
+## 6. One panel draws partial refreshes faded
+
+Seen 2026-12-15/16 on the display `6h4kg8`, firmware 1.8.12: the chart came out nearly
+blank, while the header and anything else unchanged since the previous screen stayed sharp.
+Only *changed* pixels were faint, and bits of the Friendly ID screen still showed through
+half an hour after setup. The archived PNG for the same poll was complete, so nothing was
+wrong with what the server sent.
+
+The firmware draws a 1-bit image with a partial refresh, and forces a full one every eighth
+update (`display.cpp`, `(iUpdateCount & 7) == 0`). Five photos matched that: the single good
+one was taken on a full refresh, the four faded ones on partials. **Which is which can be
+read from `polls.edn`**: a full refresh keeps the display awake longer, so every eighth
+`Wake-Time` stands out (~10.0s against ~6.3s here). That header describes the *previous*
+cycle, so the long sample belongs to the poll before the one that reported it.
+
+**Mitigation**: `:full-refresh true` on the display's `devices.edn` entry, which makes
+`/api/display` answer `"maximum_compatibility": true`; the firmware then does a full refresh
+every time. The price is a flash every 15 minutes and roughly 4s more awake per poll, so it
+is per display rather than for all of them.
+
+**Not known**: why this panel. The other display runs the same firmware and settings, and
+its full refreshes are shorter (~2s extra rather than ~4s), so the two panels differ
+somehow — a different revision, or wear. Untried: `"temperature_profile": "a"`, which selects
+the firmware's GEN2 refresh sequences and might allow partials again. If full refreshes fade
+too, suspect the hardware.
